@@ -114,17 +114,19 @@ struct OpPlan {
  * Losses still happen past the ring's depth and are counted (route_dropped) and printed at
  * shutdown. */
 static const int kRouteBanks = 32;
+/* Extra per-pass staging slots beyond slot 0 (up to 8 distinct passes per layer per step). */
+static const int kRouteMaxExtra = 7;
 
 struct RouteSlot {
     RadRouting routing{};
     int32_t*   staging[kRouteBanks] = {};   /* this layer's row of the bank's host copy */
     int        step[kRouteBanks]    = {};
-    /* How many times this layer reported into that bank. A draft head reports once per draft
-     * pass (n_spec times a step) into the same step's bank, each overwriting the last. The
-     * histograms arrive by async copy and cannot be summed here, so the bank is credited `reports`
-     * times, which is right when the passes route from the same distribution. Without it the heat
-     * engine undercounts the draft head's routing and starves its resident set. */
+    /* How many times this layer reported into that bank in one step (loop passes or draft passes). */
     int        reports[kRouteBanks] = {};
+    /* Bitmask of staging slots (bit 0 = primary, bits 1..kRouteMaxExtra = extra passes) written
+     * for this bank, and which of those bits have already been summed into staging[bank]. */
+    uint8_t    stored_mask[kRouteBanks] = {};
+    mutable uint8_t summed_mask[kRouteBanks] = {};
     /* Whether the drain has taken this bank. A bank recycled while this is false is an exact
      * count of one lost histogram. */
     bool       credited[kRouteBanks] = {};
@@ -415,8 +417,11 @@ public:
                                      int8_t* landed = nullptr) const;
     const int32_t*    last_histogram(int layer, int bank) const;
     int               last_histogram_step(int layer, int bank) const;
-    /* Reports into that bank: 1 normally, n_spec for a draft head. See RouteSlot::reports. */
+    /* Reports into that bank: 1 normally, >1 for looped layers or multi-pass draft heads. */
     int               last_histogram_reports(int layer, int bank) const;
+    /* Heat multiplier for uncaptured overwrites: 1.0 when every report landed in its own slot
+     * and was summed into last_histogram, or reports / stored_slots when a slot was reused. */
+    float             last_histogram_weight(int layer, int bank) const;
     /* True when every report into that bank came from a pure prefill pass. */
     bool              last_histogram_prefill(int layer, int bank) const;
     /* Histograms the ring lost: banks recycled for a later step while still uncredited, i.e. the
@@ -692,12 +697,17 @@ private:
         bool             touch[2] = { false, false };
         RowPrefetch      rp{};             /* its rows read ahead at every play (rowprefetch.h) */
     };
+    struct TapeRoute {
+        int        layer = 0;
+        RadRouting routing{};
+        int        slot = 0;
+    };
     struct PassTape {
         uint64_t key = 0;
         RadTape  dev = nullptr;
         std::vector<TapeStep>  steps;
         std::vector<TapeHost>  host;
-        std::vector<std::pair<int, RadRouting>> route;
+        std::vector<TapeRoute> route;
         std::vector<TapeXp> xp;
         /* What the recording added to the Ctx's counters, and the bookkeeping it ended on. */
         int64_t  issues = 0, ar_calls = 0, ar_bytes = 0, stream_waits = 0, host_syncs = 0;
@@ -767,8 +777,9 @@ private:
     static bool tapes_agree(const PassTape& a, const PassTape& b, std::string* why);
     bool     tape_seen(uint64_t key);           /* true the second time a key is asked about */
     /* A routed layer's report. `copy` false runs only the host bookkeeping, as a replay does; the
-     * copy is in the tape. */
-    int      route_report_impl(int layer, const RadRouting* r, bool copy);
+     * copy is in the tape targeting `recorded_slot`. */
+    int      route_report_impl(int layer, const RadRouting* r, bool copy,
+                               int recorded_slot = -1, int* out_slot = nullptr);
 
     std::vector<WeightTable>              wtabs_;
     std::unordered_map<uint64_t, size_t>  wtab_of_;
@@ -1015,6 +1026,16 @@ private:
     /* The card rows are the plugin's buffer (rad_route_table), which the arena owns. */
     bool                   route_dev_arena_ = false;
     RadEvent               route_done_[kRouteBanks] = {};
+    /* Extra pass buffers allocated lazily when a layer reports more than once in a step. */
+    struct RouteExtraPass {
+        int32_t* pool = nullptr;   /* pinned host: [kRouteBanks][n_layer][n_expert] */
+        int32_t* dev  = nullptr;   /* device: [n_layer][n_expert] */
+        int      lo   = 1;
+        int      hi   = 0;
+    };
+    std::vector<RouteExtraPass> route_extra_;
+    int                    ensure_route_extra(int idx);
+    bool                   route_any_dirty() const;
     /* The layers this pass reported into `route_bank_`, as [lo, hi]; lo > hi when none. */
     int                    route_bank_ = -1, route_lo_ = 1, route_hi_ = 0;
     int                    route_flush();

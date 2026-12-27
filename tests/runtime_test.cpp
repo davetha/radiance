@@ -958,6 +958,65 @@ TEST(a_bank_is_credited_once_for_every_pass_of_its_step) {
     CHECK_EQ(f.ctx.route_dropped(), (uint64_t)1);
 }
 
+/* A looped layer reports twice in one pass (and a multi-pass step can report distinct histograms
+ * across passes). Each pass keeps its own staging row so pass 2 does not overwrite pass 1, and
+ * last_histogram() returns their exact sum with weight 1.0. */
+TEST(repeated_route_reports_in_one_step_accumulate_counts) {
+    Fixture f;
+    f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    CHECK_OK(f.start());
+
+    int32_t pass1[4] = { 2, 0, 1, 0 };
+    int32_t pass2[4] = { 0, 3, 1, 0 };
+    RadRouting r1{}, r2{};
+    r1.n_expert = 4; r1.top_k = 2; r1.expert_count = pass1;
+    r2.n_expert = 4; r2.top_k = 2; r2.expert_count = pass2;
+
+    /* Same-pass loop: layer 1 reports twice before route_flush() runs at the end of the step. */
+    CHECK_OK(f.step(2, 4, [&](Ctx& c) {
+        CHECK_OK(c.route_report(1, &r1));
+        CHECK_OK(c.route_report(1, &r2));
+    }));
+    CHECK_OK(rad_stream_sync(f.ctx.stream()));
+    const int b = f.ctx.next_histogram(1, -1, 5);
+    REQUIRE(b >= 0);
+    CHECK_EQ(f.ctx.last_histogram_step(1, b), 4);
+    CHECK_EQ(f.ctx.last_histogram_reports(1, b), 2);
+    CHECK_EQ(f.ctx.last_histogram_weight(1, b), 1.0f);
+    const int32_t* h = f.ctx.last_histogram(1, b);
+    REQUIRE(h != nullptr);
+    CHECK_EQ(h[0], 2);
+    CHECK_EQ(h[1], 3);
+    CHECK_EQ(h[2], 2);
+    CHECK_EQ(h[3], 0);
+    /* Repeated reads of the same landed bank must be idempotent. */
+    const int32_t* h2 = f.ctx.last_histogram(1, b);
+    REQUIRE(h2 == h);
+    CHECK_EQ(h2[0], 2);
+    CHECK_EQ(h2[1], 3);
+    CHECK_EQ(h2[2], 2);
+    CHECK_EQ(h2[3], 0);
+    f.ctx.mark_credited(1, b);
+
+    /* Multi-pass step: two separate passes for step 5 also accumulate without overwriting. */
+    int32_t p3[4] = { 1, 1, 0, 4 };
+    RadRouting r3{};
+    r3.n_expert = 4; r3.top_k = 2; r3.expert_count = p3;
+    CHECK_OK(f.step(1, 5, [&](Ctx& c) { CHECK_OK(c.route_report(1, &r1)); }));
+    CHECK_OK(f.step(1, 5, [&](Ctx& c) { CHECK_OK(c.route_report(1, &r3)); }));
+    CHECK_OK(rad_stream_sync(f.ctx.stream()));
+    const int b5 = f.ctx.next_histogram(1, 4, 6);
+    REQUIRE(b5 >= 0);
+    CHECK_EQ(f.ctx.last_histogram_reports(1, b5), 2);
+    CHECK_EQ(f.ctx.last_histogram_weight(1, b5), 1.0f);
+    const int32_t* h5 = f.ctx.last_histogram(1, b5);
+    REQUIRE(h5 != nullptr);
+    CHECK_EQ(h5[0], 3);
+    CHECK_EQ(h5[1], 1);
+    CHECK_EQ(h5[2], 1);
+    CHECK_EQ(h5[3], 4);
+}
+
 /* A plugin's routing table (rad_route_table) is the card-side rows: a layer's row is the table's,
  * a report naming it is read from there at the end of the pass, and a report naming another
  * buffer is copied into it. A table short of a row per reporting layer is refused at bind. */

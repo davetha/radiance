@@ -100,6 +100,11 @@ void Ctx::shutdown() {
         if (e) { rad_event_destroy(e); e = nullptr; }
     route_.clear();
 
+    for (RouteExtraPass& ep : route_extra_) {
+        if (ep.pool) rad_dev_free(ep.pool, RAD_MEM_HOST_PINNED);
+        if (ep.dev) rad_dev_free(ep.dev, RAD_MEM_DEVICE);
+    }
+    route_extra_.clear();
     if (route_pool_) { rad_dev_free(route_pool_, RAD_MEM_HOST_PINNED); route_pool_ = nullptr; }
     if (route_dev_ && !route_dev_arena_) rad_dev_free(route_dev_, RAD_MEM_DEVICE);
     route_dev_ = nullptr;
@@ -651,27 +656,71 @@ int Ctx::bind_routing() {
     return RAD_OK;
 }
 
-/* Copies the pass's reported rows [route_lo_, route_hi_] to the step's host bank in one transfer
- * and records the bank's event. Called at the end of every pass. */
-int Ctx::route_flush() {
-    if (route_bank_ < 0 || route_lo_ > route_hi_) return RAD_OK;
+int Ctx::ensure_route_extra(int idx) {
+    if (idx < 0 || idx >= kRouteMaxExtra) return RAD_E_INVAL;
     const int64_t n_layer = (int64_t)route_.size();
-    const int64_t off = ((int64_t)route_bank_ * n_layer + route_lo_) * route_n_expert_;
-    const int64_t n = (int64_t)(route_hi_ - route_lo_ + 1) * route_n_expert_;
-    RAD_TRY(rad_memcpy_async(route_pool_ + off, route_dev_ + (int64_t)route_lo_ * route_n_expert_,
-                             n * (int64_t)sizeof(int32_t), stream_));
+    const int64_t elems = n_layer * kRouteBanks * route_n_expert_;
+    const int64_t bytes = elems * (int64_t)sizeof(int32_t);
+    const int64_t dbytes = n_layer * route_n_expert_ * (int64_t)sizeof(int32_t);
+    while ((int)route_extra_.size() <= idx) {
+        void* p = rad_dev_alloc(bytes, RAD_MEM_HOST_PINNED);
+        void* d = rad_dev_alloc(dbytes, RAD_MEM_DEVICE);
+        if (!p || !d) {
+            RAD_ERR("routing: extra pass %s staging failed: %s",
+                    humanb(p ? dbytes : bytes).c_str(), rad_dev_last_error());
+            if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
+            if (d) rad_dev_free(d, RAD_MEM_DEVICE);
+            return RAD_E_NOMEM;
+        }
+        std::memset(p, 0, (size_t)bytes);
+        route_extra_.push_back({ static_cast<int32_t*>(p), static_cast<int32_t*>(d), 1, 0 });
+    }
+    return RAD_OK;
+}
+
+bool Ctx::route_any_dirty() const {
+    if (route_lo_ <= route_hi_) return true;
+    for (const RouteExtraPass& ep : route_extra_)
+        if (ep.lo <= ep.hi) return true;
+    return false;
+}
+
+/* Copies each dirty pass's reported rows to the step's host bank and records the bank's event
+ * once at the end of the pass. */
+int Ctx::route_flush() {
+    if (route_bank_ < 0 || !route_any_dirty()) return RAD_OK;
+    const int64_t n_layer = (int64_t)route_.size();
+    if (route_lo_ <= route_hi_) {
+        const int64_t off = ((int64_t)route_bank_ * n_layer + route_lo_) * route_n_expert_;
+        const int64_t n = (int64_t)(route_hi_ - route_lo_ + 1) * route_n_expert_;
+        RAD_TRY(rad_memcpy_async(route_pool_ + off,
+                                 route_dev_ + (int64_t)route_lo_ * route_n_expert_,
+                                 n * (int64_t)sizeof(int32_t), stream_));
+        route_lo_ = 1;
+        route_hi_ = 0;
+    }
+    for (RouteExtraPass& ep : route_extra_) {
+        if (ep.lo > ep.hi) continue;
+        const int64_t off = ((int64_t)route_bank_ * n_layer + ep.lo) * route_n_expert_;
+        const int64_t n = (int64_t)(ep.hi - ep.lo + 1) * route_n_expert_;
+        RAD_TRY(rad_memcpy_async(ep.pool + off, ep.dev + (int64_t)ep.lo * route_n_expert_,
+                                 n * (int64_t)sizeof(int32_t), stream_));
+        ep.lo = 1;
+        ep.hi = 0;
+    }
     RAD_TRY(rad_event_record(route_done_[route_bank_], stream_));
-    route_lo_ = 1;
-    route_hi_ = 0;
     return RAD_OK;
 }
 
 int Ctx::route_report(int layer, const RadRouting* r) {
-    if (rec_ && r) rec_->route.emplace_back(layer, *r);
-    return route_report_impl(layer, r, true);
+    int slot = 0;
+    const int rc = route_report_impl(layer, r, true, -1, &slot);
+    if (rc >= 0 && rec_ && r) rec_->route.push_back({ layer, *r, slot });
+    return rc;
 }
 
-int Ctx::route_report_impl(int layer, const RadRouting* r, bool copy) {
+int Ctx::route_report_impl(int layer, const RadRouting* r, bool copy,
+                           int recorded_slot, int* out_slot) {
     if (!r) return RAD_E_INVAL;
     if (layer < 0 || (size_t)layer >= route_.size()) {
         RAD_ERR("rad_route_report: layer %d is outside the %zu layers the model declared "
@@ -719,21 +768,51 @@ int Ctx::route_report_impl(int layer, const RadRouting* r, bool copy) {
                 RAD_TRY(rf);
                 route_bank_ = bank;
             }
-            int32_t* const row = route_dev_ + (int64_t)layer * route_n_expert_;
+            /* Keep repeated reports within a step (e.g. looped layers) in distinct per-pass
+             * rows so pass 2 does not overwrite pass 1 before route_flush(). Replays keep the
+             * slot the recorded copy targeted. */
+            int slot = 0;
+            if (copy) {
+                slot = again ? std::min(s.reports[bank], kRouteMaxExtra) : 0;
+                if (slot > 0) {
+                    if (rec_) tape_pause(true);
+                    const int er = ensure_route_extra(slot - 1);
+                    if (rec_) tape_pause(false);
+                    RAD_TRY(er);
+                }
+            } else if (recorded_slot > 0 && recorded_slot <= (int)route_extra_.size()) {
+                slot = recorded_slot;
+            }
+            int32_t* const dev_base = slot == 0 ? route_dev_ : route_extra_[(size_t)(slot - 1)].dev;
+            int32_t* const row = dev_base + (int64_t)layer * route_n_expert_;
             if (copy && r->expert_count != row)
                 RAD_TRY(rad_memcpy_async(row, r->expert_count, n * (int64_t)sizeof(int32_t),
                                          stream_));
-            if (route_lo_ > route_hi_) {
-                route_lo_ = route_hi_ = layer;
+            int& lo = slot == 0 ? route_lo_ : route_extra_[(size_t)(slot - 1)].lo;
+            int& hi = slot == 0 ? route_hi_ : route_extra_[(size_t)(slot - 1)].hi;
+            if (lo > hi) {
+                lo = hi = layer;
             } else {
-                if (layer < route_lo_) route_lo_ = layer;
-                if (layer > route_hi_) route_hi_ = layer;
+                if (layer < lo) lo = layer;
+                if (layer > hi) hi = layer;
             }
             const uint8_t pf =
                 (batch_ && batch_->phase == RAD_PHASE_PREFILL && batch_->n_tok > 0) ? 1u : 0u;
             s.reports[bank] = again ? s.reports[bank] + 1 : 1;
             s.prefill[bank] = again ? (uint8_t)(s.prefill[bank] & pf) : pf;
+            const uint8_t bit = (uint8_t)(1u << slot);
+            if (!again) {
+                s.stored_mask[bank] = bit;
+                s.summed_mask[bank] = (uint8_t)(slot == 0 ? 1u : 0u);
+            } else if (slot == 0) {
+                s.stored_mask[bank] |= 1u;
+                s.summed_mask[bank] = 1u;
+            } else {
+                s.stored_mask[bank] |= bit;
+                s.summed_mask[bank] &= (uint8_t)~bit;
+            }
             s.step[bank] = step;
+            if (out_slot) *out_slot = slot;
 
             /* RADIANCE_DEBUG_ROUTING=<layer>: prints that layer's histogram for the first steps.
              * It synchronises the stream, so it is off by default.
@@ -754,7 +833,10 @@ int Ctx::route_report_impl(int layer, const RadRouting* r, bool copy) {
                                      n * (int64_t)sizeof(int32_t), stream_) >= 0 &&
                     rad_stream_sync(stream_) >= 0)
                     for (int64_t i = 0; i < n; ++i) dtot += direct[(size_t)i];
-                const int32_t* h = s.staging[bank];
+                const int64_t dbg_off =
+                    ((int64_t)bank * (int64_t)route_.size() + layer) * route_n_expert_;
+                const int32_t* h =
+                    slot == 0 ? s.staging[bank] : route_extra_[(size_t)(slot - 1)].pool + dbg_off;
                 int64_t tot = 0, used = 0, mx = 0; int arg = 0;
                 for (int64_t i = 0; i < n; ++i) {
                     tot += h[i];
@@ -809,7 +891,24 @@ const int32_t* Ctx::last_histogram(int layer, int bank) const {
     if (layer < 0 || (size_t)layer >= route_.size()) return nullptr;
     if (bank < 0 || bank >= kRouteBanks) return nullptr;
     const RouteSlot& s = route_[(size_t)layer];
-    return s.step[bank] >= 0 ? s.staging[bank] : nullptr;
+    if (s.step[bank] < 0) return nullptr;
+    const uint8_t m = s.stored_mask[bank];
+    const uint8_t pending = (uint8_t)(m & ~s.summed_mask[bank]);
+    if (pending) {
+        const int64_t n_layer = (int64_t)route_.size();
+        const int64_t row_off = ((int64_t)bank * n_layer + layer) * route_n_expert_;
+        int32_t* const dst = s.staging[bank];
+        if (!s.summed_mask[bank] && !(m & 1u))
+            std::memset(dst, 0, (size_t)route_n_expert_ * sizeof(int32_t));
+        for (int p = 1; p <= kRouteMaxExtra; ++p) {
+            if (!(pending & (1u << p))) continue;
+            if ((size_t)(p - 1) >= route_extra_.size()) continue;
+            const int32_t* const src = route_extra_[(size_t)(p - 1)].pool + row_off;
+            for (int64_t i = 0; i < route_n_expert_; ++i) dst[i] += src[i];
+        }
+        s.summed_mask[bank] = m;
+    }
+    return s.staging[bank];
 }
 
 int Ctx::last_histogram_step(int layer, int bank) const {
@@ -822,6 +921,17 @@ int Ctx::last_histogram_reports(int layer, int bank) const {
     if (layer < 0 || (size_t)layer >= route_.size()) return 0;
     if (bank < 0 || bank >= kRouteBanks) return 0;
     return route_[(size_t)layer].reports[bank];
+}
+
+float Ctx::last_histogram_weight(int layer, int bank) const {
+    if (layer < 0 || (size_t)layer >= route_.size()) return 1.0f;
+    if (bank < 0 || bank >= kRouteBanks) return 1.0f;
+    const RouteSlot& s = route_[(size_t)layer];
+    const int reps = s.reports[bank];
+    int stored = 0;
+    for (uint8_t m = s.stored_mask[bank]; m; m &= (uint8_t)(m - 1)) ++stored;
+    if (stored > 0 && reps > stored) return (float)reps / (float)stored;
+    return 1.0f;
 }
 
 bool Ctx::last_histogram_prefill(int layer, int bank) const {
@@ -1372,9 +1482,9 @@ bool Ctx::tapes_agree(const PassTape& a, const PassTape& b, std::string* why) {
         }
     }
     for (size_t i = 0; i < a.route.size(); ++i)
-        if (a.route[i].first != b.route[i].first ||
-            std::memcmp(&a.route[i].second, &b.route[i].second, sizeof(RadRouting)) != 0) {
-            *why = fmt("routing report %zu (layer %d) differs", i, a.route[i].first);
+        if (a.route[i].layer != b.route[i].layer || a.route[i].slot != b.route[i].slot ||
+            std::memcmp(&a.route[i].routing, &b.route[i].routing, sizeof(RadRouting)) != 0) {
+            *why = fmt("routing report %zu (layer %d) differs", i, a.route[i].layer);
             return false;
         }
     std::string d;
@@ -1460,10 +1570,11 @@ int Ctx::play_pass(PassTape& t) {
         case kTapeRoute: {
             const int step = batch_ ? batch_->step : 0;
             const int bank = ((step % kRouteBanks) + kRouteBanks) % kRouteBanks;
-            if (route_lo_ <= route_hi_ && route_bank_ != bank) rc = flush_play();
-            if (rc >= 0)
-                rc = route_report_impl(t.route[(size_t)st.a].first, &t.route[(size_t)st.a].second,
-                                       false);
+            if (route_any_dirty() && route_bank_ != bank) rc = flush_play();
+            if (rc >= 0) {
+                const TapeRoute& rp = t.route[(size_t)st.a];
+                rc = route_report_impl(rp.layer, &rp.routing, false, rp.slot);
+            }
             break;
         }
         case kTapeXp: {
@@ -1516,8 +1627,8 @@ int Ctx::play_pass(PassTape& t) {
         if (step_status_ >= 0) step_status_ = rc;
         return rc;
     }
-    for (const auto& rp : t.route) {
-        const int rc = route_report_impl(rp.first, &rp.second, false);
+    for (const TapeRoute& rp : t.route) {
+        const int rc = route_report_impl(rp.layer, &rp.routing, false, rp.slot);
         if (rc < 0) {
             if (step_status_ >= 0) step_status_ = rc;
             return rc;

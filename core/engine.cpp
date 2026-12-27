@@ -1481,11 +1481,11 @@ void Engine::tiering_dispatch(Rank& r, int step) {
     for (size_t i = 0; i < rows.size(); ++i) {
         if (i + kAhead < rows.size()) r.heat.prefetch(rows[i + kAhead].h, n_ex);
         const Rank::HeatRow& hr = rows[i];
-        /* A bank can hold several passes (a draft head reports once per pass into one bank), so
-         * weight it by the report count, or the layer's experts are underpriced and drained. */
-        const int reps = r.ctx.last_histogram_reports(hr.layer, hr.bank);
+        /* Distinct passes captured into separate staging slots are already summed into hr.h;
+         * only scale when a slot was overwritten by additional reports in the same step. */
+        const float weight = r.ctx.last_histogram_weight(hr.layer, hr.bank);
         const bool pf = r.ctx.last_histogram_prefill(hr.layer, hr.bank);
-        r.heat.observe(hr.layer, hr.h, n_ex, reps > 1 ? (float)reps : 1.0f, pf);
+        r.heat.observe(hr.layer, hr.h, n_ex, weight, pf);
         /* The row is in cache now. */
         if (xs) xstats_credit(xs, r.ctx, hr.layer, hr.bank, hr.h);
         r.heat_seen[(size_t)hr.layer] = r.ctx.last_histogram_step(hr.layer, hr.bank);
