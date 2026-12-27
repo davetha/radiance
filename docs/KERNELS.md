@@ -16,6 +16,7 @@ Radiance loads kernel libraries from `$RADIANCE_HOME/kernels/*.so` in alphabetic
 | `libavx` | x86-64 CPU (AVX-512 / AVX2+FMA / AVX / scalar) | Production host kernels, runtime-dispatched by CPU feature |
 | `libref` | Host C++ | Reference oracle for `rad-kbench` and unit tests |
 | `plugin/glm` | AMD RDNA4 (`^gfx12`) + host ref | Fused GLM-5.3-Flash SwiGLU/quant and int8 MLA kernels |
+| `plugin/glmloop` | AMD RDNA4 (`^gfx12`) + host ref | GLM-5.4 loop gate/blend, split/rotated MLA KV store & 1/2-bank attention, DFlash2 h64 attention |
 | `plugin/spechub` | AMD RDNA3/4 (`^gfx1[12]`) + host ref | Maximal-coupling speculative draft verification kernels |
 
 ## Verifying & Benchmarking with `rad-kbench`

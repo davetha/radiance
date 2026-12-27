@@ -1,0 +1,34 @@
+# glm54-iq3r-v4-df2.recipe -- GLM-5.4 IQ3R-V4 + Inferact/GLM-5.4-DFlash2 drafter.
+#
+#   rad-convert <GLM-5.4 checkpoint> --draft-model <GLM-5.4-DFlash2> \
+#       --recipe data/recipes/glm54-iq3r-v4-df2.recipe --kv-cache-dtype i6r \
+#       -o glm54-iq3r-v4-df2.rad
+
+*dflash.fc.weight                     rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+*dflash.blk.*.attn_q.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+*dflash.blk.*.attn_k.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+*dflash.blk.*.attn_v.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+*dflash.blk.*.attn_output.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+*dflash.blk.*.ffn_gate_up.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+*dflash.blk.*.ffn_down.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+*dflash.draft_head.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+*blk.*.ffn_gate_up_exps.*.weight     gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+*blk.*.ffn_down_exps.*.weight        gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+
+*blk.*.ffn_gate_up_shexp.weight      rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_down_shexp.weight         rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_gate_up.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_down.weight               rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+
+*blk.*.attn_q_a.weight               rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_q_b.weight               rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_kv_a_lat.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_idx_wq_b.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_output.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+
+*blk.*.attn_kv_a_rope.weight         cast dtype=bf16
+*blk.*.attn_kv_b.weight              cast dtype=bf16
+*blk.*.attn_idx_wk.weight            cast dtype=bf16
+*blk.*.attn_idx_weights.weight       cast dtype=bf16
+loop_region_gate_1_*                 cast dtype=bf16

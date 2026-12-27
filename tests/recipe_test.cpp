@@ -1180,4 +1180,48 @@ TEST(the_moss_image_recipes_cast_the_whole_vae_to_bf16) {
     }
 }
 
+TEST(the_glm54_iq3r_v4_recipes_decide_the_model_they_were_written_for) {
+    Recipe base, df2;
+    REQUIRE(load_shipped("glm54-iq3r-v4.recipe", &base));
+    REQUIRE(load_shipped("glm54-iq3r-v4-df2.recipe", &df2));
+
+    const std::string iq8r = "rtn:block2=1x*,clamp=sym,codes=i8,group=256,rule=search,"
+                             "scale=u8,scale2=bf16,transform=fwht128";
+    const std::string exp_gu = "gptq:block=1x*,codes=u3,scale=f32,tcq=16,tcq_code=mad,"
+                               "tcq_gain=1.08,tcq_rows=512,transform=fwht128";
+    const std::string exp_dn = "gptq:block=1x*,codes=u3,scale=f32,tcq=16,tcq_code=mad,"
+                               "tcq_gain=1.08,tcq_rows=256,transform=fwht128";
+    const std::string df_i8 = "rtn:clamp=sym,codes=i8,group=128,rule=search,"
+                              "scale=bf16,transform=fwht128";
+
+    auto expect = [](const Recipe& r, const std::string& name, const std::string& want) {
+        const RecipeRule* m = r.match(name);
+        const std::string got = m ? m->quantizer + ":" + m->options_text() : "<no rule>";
+        CHECK_EQ(name + ": " + got, name + ": " + want);
+    };
+
+    for (const Recipe* rp : { &base, &df2 }) {
+        expect(*rp, "blk.0.ffn_gate_up.weight", iq8r);
+        expect(*rp, "blk.2.ffn_down.weight", iq8r);
+        expect(*rp, "blk.3.ffn_gate_up_exps.0.weight", exp_gu);
+        expect(*rp, "blk.77.ffn_down_exps.255.weight", exp_dn);
+        expect(*rp, "blk.26.ffn_gate_up_shexp.weight", iq8r);
+        expect(*rp, "blk.26.attn_q_a.weight", iq8r);
+        expect(*rp, "blk.26.attn_kv_a_lat.weight", iq8r);
+        expect(*rp, "blk.26.attn_kv_a_rope.weight", "cast:dtype=bf16");
+        expect(*rp, "blk.26.attn_kv_b.weight", "cast:dtype=bf16");
+        expect(*rp, "blk.26.attn_idx_wq_b.weight", iq8r);
+        expect(*rp, "blk.26.attn_idx_wk.weight", "cast:dtype=bf16");
+        expect(*rp, "loop_region_gate_1_0.weight", "cast:dtype=bf16");
+        expect(*rp, "loop_region_gate_1_1.bias", "cast:dtype=bf16");
+        expect(*rp, "blk.3.ffn_gate_inp.weight", "<no rule>");
+        expect(*rp, "token_embd.weight", "<no rule>");
+        expect(*rp, "output.weight", "<no rule>");
+    }
+    expect(df2, "dflash.fc.weight", df_i8);
+    expect(df2, "dflash.blk.0.attn_q.weight", df_i8);
+    expect(df2, "dflash.blk.4.ffn_down.weight", df_i8);
+    expect(df2, "dflash.draft_head.weight", df_i8);
+}
+
 RAD_TEST_MAIN()

@@ -1,0 +1,26 @@
+# glm54-iq3r-v4.recipe -- GLM-5.4 (zai-org/GLM-5.4, GlmLoopForConditionalGeneration) from its
+# MXFP8 checkpoint for arch/glmloop: IQ3R-V4 routed experts (uniform 3-bit computed trellis, RTN),
+# IQ8R trunk (group=256), and bf16/f32 for rope/kv_b/indexer/routers/norms/loop gates.
+#
+#   rad-convert <GLM-5.4 checkpoint> --recipe data/recipes/glm54-iq3r-v4.recipe --max-spec 0 \
+#       --kv-cache-dtype i6r -o glm54-iq3r-v4.rad
+
+*blk.*.ffn_gate_up_exps.*.weight     gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+*blk.*.ffn_down_exps.*.weight        gptq codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08
+
+*blk.*.ffn_gate_up_shexp.weight      rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_down_shexp.weight         rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_gate_up.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_down.weight               rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+
+*blk.*.attn_q_a.weight               rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_q_b.weight               rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_kv_a_lat.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_idx_wq_b.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_output.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+
+*blk.*.attn_kv_a_rope.weight         cast dtype=bf16
+*blk.*.attn_kv_b.weight              cast dtype=bf16
+*blk.*.attn_idx_wk.weight            cast dtype=bf16
+*blk.*.attn_idx_weights.weight       cast dtype=bf16
+loop_region_gate_1_*                 cast dtype=bf16

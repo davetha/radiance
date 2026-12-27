@@ -53,6 +53,7 @@ plugin/spechub/   the draft-coupling ops (`mtp_couple_propose`, `mtp_couple_veri
                   `dflash_couple_propose`, `draft-coupling: on`): schemas and shapes on the host,
                   launches on the card and in a host reference
 plugin/glm/       GLM-5.3-Flash's fused kernels, ops only glm5next issues
+plugin/glmloop/   GLM-5.4's loop, split/rotated MLA KV, and DFlash2 h64 kernels
 arch/<id>/        one architecture plugin per directory
 tools/            rad-info, rad-convert, rad-sidecar, rad-export, rad-kbench, rad-tune,
                   rad-schemas, rad-tokcheck, rad-yaml, rad-pdf, rad-chatparse, rad-gbnf-check

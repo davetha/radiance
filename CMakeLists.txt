@@ -419,6 +419,8 @@ add_subdirectory(arch)
 add_subdirectory(plugin/spechub)
 # glm: GLM-5.3-Flash's own fused kernels, ops only glm5next issues where a library declares them.
 add_subdirectory(plugin/glm)
+# glmloop: GLM-5.4's loop, split/rotated MLA KV, and DFlash2 h64 kernels.
+add_subdirectory(plugin/glmloop)
 add_subdirectory(tools)
 if(RAD_BUILD_TESTS)
   enable_testing()

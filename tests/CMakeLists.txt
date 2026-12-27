@@ -19,7 +19,7 @@
 # depending on core/build/'s builder. With the archive linked, a new ABI call missing from the fake
 # would pull in rad_builder.cpp.o and collide on every rad_decl_* symbol; without it the error is a
 # single undefined reference.
-set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test voxcpm2_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test laguna_arch_test relicy2k_test nemotronh_test qwen25_vit_test zimage_arch_test mossimage_arch_test seedvr2_test flashvsr_arch_test kandinskyimagesr_arch_test moe_calib_rows_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test mistrallarge5_vision_test)
+set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test voxcpm2_arch_test fishomni_arch_test flint_arch_test glm5next_test glmloop_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test laguna_arch_test relicy2k_test nemotronh_test qwen25_vit_test zimage_arch_test mossimage_arch_test seedvr2_test flashvsr_arch_test kandinskyimagesr_arch_test moe_calib_rows_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test mistrallarge5_vision_test)
 
 # Pure header-only / standalone host tests grouped into rad_suite_standalone (zero rad_core link).
 set(RAD_SUITE_STANDALONE_TESTS
@@ -86,7 +86,7 @@ set(RAD_GROUPED_TESTS
 # `gpu` (never as host-skipping `fast;unit` entries).
 set(RAD_TESTS_GPU_ONLY
     spechub_device_test r4d_swiglu_rows_device_test nemotron35_device_test
-    r4d_ggml_wmma_device_test r4d_bf16_capacity_test glm_device_test
+    r4d_ggml_wmma_device_test r4d_bf16_capacity_test glm_device_test glmloop_device_test
     quant_ggml_gpu_test quant_tcq_gpu_test)
 
 # kbench_mutant_test runs rad-kbench itself against known-bad kernel libraries and exports core
@@ -906,7 +906,7 @@ if(TARGET quant_ggml_gpu_test)
     RAD_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 endif()
 if(RAD_HIP_FOUND)
-  foreach(n device_test mem_test runtime_test quant_tcq_gpu_test glm_device_test quant_ggml_gpu_test)
+  foreach(n device_test mem_test runtime_test quant_tcq_gpu_test glm_device_test glmloop_device_test quant_ggml_gpu_test)
     if(TARGET ${n})
       add_test(NAME ${n}_card COMMAND ${n} -perf_)
       set_tests_properties(${n}_card PROPERTIES
@@ -945,6 +945,16 @@ if(TARGET glm AND TARGET glm_device_test)
   if(TARGET libr4d)
     add_dependencies(glm_device_test libr4d)
   endif()
+endif()
+
+# glmloop_device_test checks plugin/glmloop's device rows (14 KV formats, attn1/2, gate/blend,
+# DFlash2 h64) against its host reference rows on a gfx12 card.
+if(TARGET glmloop AND TARGET glmloop_device_test)
+  target_link_libraries(glmloop_device_test PRIVATE ${CMAKE_DL_LIBS})
+  target_include_directories(glmloop_device_test PRIVATE ${CMAKE_SOURCE_DIR}/plugin/glmloop)
+  target_compile_definitions(glmloop_device_test PRIVATE
+    RAD_GLMLOOP_LIB="${RAD_PLUGIN_OUT}/kernels/glmloop.so")
+  add_dependencies(glmloop_device_test glmloop)
 endif()
 
 # plugin_test (in rad_suite_core) and shipped_plugins_test run libr4d cases when RDNA4 is built.
@@ -1028,7 +1038,7 @@ endforeach()
 
 # arch_test and nemotronh_test read libref's vocabulary from $RADIANCE_HOME/kernels to check that
 # each architecture declares on it, and glm5next_test checks both libref and libavx schemas.
-foreach(t arch_test breeze_arch_test voxcpm2_arch_test flashvsr_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test mistrallarge5_vision_test)
+foreach(t arch_test breeze_arch_test voxcpm2_arch_test flashvsr_arch_test glm5next_test glmloop_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test mistrallarge5_vision_test)
   if(TARGET libref AND TARGET ${t})
     add_dependencies(${t} libref)
   endif()
@@ -1038,6 +1048,13 @@ if(TARGET libavx AND TARGET glm5next_test)
 endif()
 if(TARGET glm AND TARGET glm5next_test)
   add_dependencies(glm5next_test glm)
+endif()
+if(TARGET glmloop_test)
+  target_link_libraries(glmloop_test PRIVATE ${CMAKE_DL_LIBS})
+  target_compile_definitions(glmloop_test PRIVATE RAD_TEST_HOME="${RAD_PLUGIN_OUT}")
+  if(TARGET glmloop)
+    add_dependencies(glmloop_test glmloop)
+  endif()
 endif()
 
 # kbench_mutant_test runs rad-kbench against the deliberately defective kernel libraries
