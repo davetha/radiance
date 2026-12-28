@@ -283,10 +283,11 @@ static MoeQ::Src moe_source(const Model& m, Names& nm, int l) {
     s.shared = nm.ckpt("%s.mlp.shared_experts", pre);
     s.cfg.n_expert_all = m.n_experts;
     s.cfg.top_k = kTopK;
+    const int r = g.rank < g.world ? g.rank : 0;
     s.cfg.n_ff_shared = kExpertFF / g.world;
     if (g.world > 1) {
-        s.cfg.shared_lo = g.rank * (kExpertFF / g.world);
-        s.cfg.shared_hi = (g.rank + 1) * (kExpertFF / g.world);
+        s.cfg.shared_lo = r * (kExpertFF / g.world);
+        s.cfg.shared_hi = (r + 1) * (kExpertFF / g.world);
     }
     if (m.whole_experts) {
         s.cfg.n_expert = m.ne_rank;
@@ -297,8 +298,8 @@ static MoeQ::Src moe_source(const Model& m, Names& nm, int l) {
         s.cfg.n_expert = m.n_experts;
         s.cfg.n_ff_exp = kExpertFF / g.world;
         for (int q = 0; q < 2; ++q) {
-            s.cfg.ff_lo[q] = g.rank * (kExpertFF / g.world);
-            s.cfg.ff_hi[q] = (g.rank + 1) * (kExpertFF / g.world);
+            s.cfg.ff_lo[q] = r * (kExpertFF / g.world);
+            s.cfg.ff_hi[q] = (r + 1) * (kExpertFF / g.world);
         }
     }
     s.cfg.rows = std::min<int64_t>(g.max_tok, 1024);
@@ -561,9 +562,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    /* Routed experts: whole on their rank at TP2 (or plain BF16 at TP1). */
-    m.whole_experts = (world == 2) || g.w_bf16;
-    if (world == 2) {
+    /* Routed experts: width-sharded at TP2 by default (IQR/int8); opt into whole-expert EP2 via
+     * --weights-disk-tier, --expert-split, plain BF16, or RAD_GLMLOOP_EP2=1. */
+    const bool has_split = ctx->expert_split && *ctx->expert_split;
+    if (world != 2 && has_split) {
+        fprintf(stderr, "radiance: glmloop: expert-split applies at TP2 only\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    const char* ep_env = std::getenv("RAD_GLMLOOP_EP2");
+    const bool want_ep = (ep_env && std::strcmp(ep_env, "1") == 0);
+    m.whole_experts = g.w_bf16 || (world == 2 && (ctx->expert_file_tier || has_split || want_ep));
+    if (m.whole_experts && world == 2) {
         bool given = false;
         const int ep_rank = g.rank < g.world ? g.rank : 0;
         if (!rad_expert_split(m.n_experts, world, ep_rank, 2, ctx->expert_split, &m.ne_rank,
@@ -576,9 +585,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     } else if (m.whole_experts) {
         m.ne_rank = m.n_experts;
         m.ne_base = 0;
-    } else if (ctx->expert_split && *ctx->expert_split) {
-        fprintf(stderr, "radiance: glmloop: expert-split applies at TP2 only\n");
-        return RAD_E_UNSUPPORTED;
     }
 
     /* Probe each routed layer's expert format before sizing buffers. */
@@ -692,11 +698,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(df_declare(b, m, meta, ctx));
     rad_note(b,
              "GLM-5.4: TP%d, %lld layers / %d visits (loop %d..%d x2), %s trunk, %s routed experts "
-             "(%lld a rank), %s (%d B/tok/L) latent caches, attention replicated%s",
+             "(%lld a rank, %s), %s (%d B/tok/L) latent caches, attention replicated%s",
              world, (long long)m.n_layers, m.n_visits, m.loop_start, m.loop_end - 1,
              g.w_bf16 ? "BF16" : "IQ8R",
              g.w_bf16 ? "BF16" : (m.moe_src[(size_t)m.n_dense].cfg.expert_iqr ? "IQR" : "int8"),
              (long long)(m.whole_experts ? m.ne_rank : m.n_experts),
+             m.whole_experts ? "whole/EP" : "width-sharded",
              glmloop_kv_fmt_name(m.kv_fmt), glmloop_kv_row_bytes(m.kv_fmt),
              m.have_df ? ", DFlash2 drafter" : "");
     return RAD_OK;

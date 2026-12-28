@@ -22,8 +22,11 @@ drafter (`Inferact/GLM-5.4-DFlash2`). Text serving is implemented by `arch/glmlo
   `head_dim = 128`, GPT-J RoPE on `[0, 64)`, `top_k = 2048`, `window = 0`) runs on 21 full layers
   (`0, 1, 2, 6, 10, ..., 74`); the remaining 57 shared layers reuse the most recent full layer's
   selection.
-- **Parallelism:** TP1 and TP2 (attention replicated, routed experts whole per rank at TP2 with
-  host-RAM tiering supported).
+- **Parallelism:** TP1 and TP2 (attention replicated). At TP2 the routed experts are split by
+  width across both ranks (each rank holds half of every expert's FFN), which balances PCIe traffic
+  exactly and lets half-size experts fill VRAM gaps. Whole experts per rank (EP2) are still used
+  with `--weights-disk-tier`, `--expert-split`, BF16 checkpoints, or `RAD_GLMLOOP_EP2=1`. On 2x
+  R9700 with `i6r` KV, width sharding took decode from 4.52 to 5.65 tok/s with no speculation.
 
 ## Loop Semantics
 
