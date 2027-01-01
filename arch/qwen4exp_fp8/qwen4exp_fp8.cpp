@@ -320,11 +320,14 @@ struct Model {
      * (SGLang's Qwen 4 capture in _prepare_attn_stage, sglang PR #55182; RadixArk's
      * Qwen4-35B-A3B-Dflash2 was trained on it). `pool_rows` at k = 1 copies those rows into the
      * tap's column slice of `dflash_src` before the block overwrites `a_x.x`. The mean of the four
-     * sub-streams after layer i accepted 45 % at the first draft position against 56 % here. */
+     * sub-streams after layer i accepted 45 % at the first draft position against 56 % here.
+     * Drafters trained on that mean instead (draft.dflash_config.stream_mean = 1) get it:
+     * `pool_rows` at k = hc over `b_h`, which still holds the stream after layer i. */
     enum { MAX_TAPS = 8 };
     int      n_taps = 0;
     int      tap_layer[MAX_TAPS] = {};
     bool     has_tail_tap = false;
+    bool     tap_stream_mean = false;
     rad_buf  b_dfsrc = 0;                 /* [max_tok, n_taps * n_embd] */
     rad_op   op_tap = 0;
 };
@@ -391,8 +394,8 @@ static void block_slice(int64_t nb, int world, int64_t place, int64_t* lo, int64
 }
 
 /* The DFlash2 drafter: its geometry, KV group, buffers and block. qwen35_fp8's declare_dflash2,
- * reading the same `draft.` keys; only the trunk side differs (the taps are the wide stream's
- * sub-stream means, see Model::op_tap, and the lm_head the rerank reads is this model's int8 one).
+ * reading the same `draft.` keys; only the trunk side differs (the taps, see Model::op_tap, and
+ * the lm_head the rerank reads is this model's int8 one).
  *
  * Nothing is defaulted quietly: a `draft.` config that does not describe a drafter this engine
  * implements is refused by name, because a silently ignored scale factor would only lower
@@ -1466,12 +1469,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     if (m.tap_layer[t] + 1 == (int)g.n_layer) m.has_tail_tap = true;
                 m.b_dfsrc = decl_b(b, nm.f("dflash_src"), g.act_dtype,
                                    {T, (int64_t)m.n_taps * g.n_embd});
+                m.tap_stream_mean =
+                    rad_meta_geti(meta, "draft.dflash_config.stream_mean", 0) != 0;
+                if (m.tap_stream_mean && g.rank == 0)
+                    fprintf(stderr, "radiance: qwen4exp: DFlash2 taps: mean of the %lld hc "
+                            "sub-streams (draft.dflash_config.stream_mean)\n", (long long)m.hccfg.hc);
+                const int64_t k = m.tap_stream_mean ? m.hccfg.hc : 1;
                 m.op_tap = rw(b, RAD_OP(b, "pool_rows",
-                                  RAD_PARAMS(RAD_RANGE("M", 1, T),
-                                             RAD_INT("n", g.n_embd), RAD_INT("k", 1),
+                                  RAD_PARAMS(RAD_RANGE("M", k, T * k),
+                                             RAD_INT("n", g.n_embd), RAD_INT("k", k),
                                              RAD_STR("dtype", g.dtype)),
                                   RAD_NOWEIGHTS),
-                              {m.a_x.x}, {m.b_dfsrc});
+                              {m.tap_stream_mean ? m.b_h : m.a_x.x}, {m.b_dfsrc});
                 if (!m.op_tap) return RAD_E_INVAL;
             }
         }
@@ -2386,11 +2395,13 @@ static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
 }
 
 /* The DFlash2 taps of target layer `li`: called once layer li + 1's HC read has left its normed
- * block input in `a_x.x`, it copies those rows into the tap's column slice (Model::op_tap). */
+ * block input in `a_x.x`, it copies those rows (or, with tap_stream_mean, the mean of the hc
+ * sub-streams of `b_h`) into the tap's column slice (Model::op_tap). */
 static void issue_taps(RadCtx* c, const Model& m, int64_t li, int64_t T) {
+    const int64_t k = m.tap_stream_mean ? m.hccfg.hc : 1;
     for (int t = 0; t < m.n_taps; ++t) {
         if (m.tap_layer[t] != (int)li) continue;
-        RAD_ISSUE_N(c, m.op_tap, T, brows(m.a_x.x, T),
+        RAD_ISSUE_N(c, m.op_tap, T * k, brows(m.tap_stream_mean ? m.b_h : m.a_x.x, T),
                     bcol(m.b_dfsrc, (int64_t)t * m.g.n_embd, m.g.n_embd, T));
     }
 }
